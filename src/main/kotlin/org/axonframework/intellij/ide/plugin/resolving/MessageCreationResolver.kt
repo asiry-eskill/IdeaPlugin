@@ -19,10 +19,8 @@ package org.axonframework.intellij.ide.plugin.resolving
 import com.intellij.ide.highlighter.JavaFileType
 import com.intellij.openapi.project.Project
 import com.intellij.psi.JavaPsiFacade
-import com.intellij.psi.JavaRecursiveElementWalkingVisitor
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiManager
-import com.intellij.psi.PsiMethod
 import com.intellij.psi.search.FileTypeIndex
 import com.intellij.psi.search.searches.ClassInheritorsSearch
 import com.intellij.psi.search.searches.MethodReferencesSearch
@@ -33,6 +31,9 @@ import org.axonframework.intellij.ide.plugin.util.axonScope
 import org.axonframework.intellij.ide.plugin.util.createCachedValue
 import org.axonframework.intellij.ide.plugin.util.findParentHandlers
 import org.axonframework.intellij.ide.plugin.util.javaFacade
+import org.jetbrains.kotlin.idea.KotlinFileType
+import org.jetbrains.uast.UFile
+import org.jetbrains.uast.toUElementOfType
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -77,34 +78,36 @@ class MessageCreationResolver(private val project: Project) {
                     .flatMap { ref -> createCreators(clazz.qualifiedName!!, ref.element) }
             }
 
-        // Additional: detect usage as parameters of Spring boot endpoints
         val springParamCreators = mutableListOf<MessageCreator>()
+        val springAnnotationSuffixes = setOf("GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping", "RequestMapping")
 
-        FileTypeIndex.getFiles(JavaFileType.INSTANCE, scope).forEach { virtualFile ->
-            if (!virtualFile.name.endsWith(".java")) return@forEach
+        val allFiles = FileTypeIndex.getFiles(JavaFileType.INSTANCE, scope) +
+                FileTypeIndex.getFiles(KotlinFileType.INSTANCE, scope)
 
+        allFiles.forEach { virtualFile ->
             val fileText = virtualFile.contentsToByteArray().toString(Charsets.UTF_8)
-            if (!clazz.name?.let { fileText.contains(it) }!!) return@forEach  // 💡 cheap string match
+            if (clazz.name == null || !fileText.contains(clazz.name!!)) return@forEach
 
             val psiFile = PsiManager.getInstance(project).findFile(virtualFile) ?: return@forEach
+            val uFile = psiFile.toUElementOfType<UFile>() ?: return@forEach
 
-            psiFile.accept(object : JavaRecursiveElementWalkingVisitor() {
-                override fun visitMethod(method: PsiMethod) {
-                    method.parameterList.parameters.forEach { param ->
-                        val type = param.type.canonicalText
-                        if (type == payload || psiFacade.findClass(type, scope)?.isInheritor(clazz, true) == true) {
-                            val hasSpringWebAnnotation = method.annotations.any {
-                                val name = it.qualifiedName ?: return@any false
-                                name.endsWith("GetMapping") || name.endsWith("PostMapping") || name.endsWith("PutMapping") ||
-                                        name.endsWith("DeleteMapping") || name.endsWith("PatchMapping") || name.endsWith("RequestMapping")
-                            }
-                            if (hasSpringWebAnnotation) {
-                                springParamCreators += createCreators(payload, param)
+            uFile.classes.forEach { uClass ->
+                uClass.methods.forEach { uMethod ->
+                    val hasSpringWebAnnotation = uMethod.annotations.any { annotation ->
+                        val name = annotation.qualifiedName ?: return@any false
+                        springAnnotationSuffixes.any { name.endsWith(it) }
+                    }
+                    if (hasSpringWebAnnotation) {
+                        uMethod.uastParameters.forEach { param ->
+                            val type = param.type.canonicalText
+                            if (type == payload || psiFacade.findClass(type, scope)?.isInheritor(clazz, true) == true) {
+                                val sourcePsi = param.sourcePsi ?: return@forEach
+                                springParamCreators += createCreators(payload, sourcePsi)
                             }
                         }
                     }
                 }
-            })
+            }
         }
 
 
